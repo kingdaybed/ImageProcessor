@@ -1,6 +1,7 @@
 from lib import *
 
 class ModernImageProcessorApp:
+    
     def __init__(self, root):
         self.root = root
         self.root.title("ImageFlow Pro - Professional Image Processing")
@@ -2084,46 +2085,74 @@ class ModernImageProcessorApp:
         self.queue_operation(do_segmentation, (img_array,), callback=on_complete)
     
     def _perform_accurate_segmentation(self, original_img, x1, y1, x2, y2):
-        img_array = np.array(original_img)
-        
-        if len(img_array.shape) == 2:
-            img_array = cv2.cvtColor(img_array, cv2.COLOR_GRAY2RGB)
-        elif img_array.shape[2] == 4:
-            img_array = cv2.cvtColor(img_array, cv2.COLOR_RGBA2RGB)
-        
-        # Extract the selected region
-        roi = img_array[y1:y2, x1:x2].copy()
-        
-        if roi.size == 0:
-            return Image.fromarray(img_array)
-        
-        try:
-            from rembg import remove
-            
-            # Convert ROI to PIL Image for rembg
-            roi_pil = Image.fromarray(roi)
-            
-            # Use rembg to remove background from the region
-            result_roi = remove(roi_pil)
-            
-            # Convert result back to numpy array
-            result_roi_array = np.array(result_roi)
-            
-            # Create output image - everything outside box is transparent
-            final_result = np.zeros((img_array.shape[0], img_array.shape[1], 4), dtype=np.uint8)
-            # Only the selected region has content, rest is transparent (0)
-            final_result[y1:y2, x1:x2] = result_roi_array
-            
-            return Image.fromarray(final_result, 'RGBA')
-        except:
-            # Fallback: return just the cropped region with alpha channel
-            cropped = img_array[y1:y2, x1:x2]
-            # Create RGBA with full opacity
-            h, w = cropped.shape[:2]
-            rgba = np.zeros((h, w, 4), dtype=np.uint8)
-            rgba[:, :, :3] = cropped
-            rgba[:, :, 3] = 255
-            return Image.fromarray(rgba, 'RGBA')
+
+        # Convert numpy array directly WITHOUT color conversion
+        if isinstance(original_img, np.ndarray):
+            img = Image.fromarray(original_img)
+        else:
+            img = original_img
+
+        # Keep original colors
+        original_rgba = img.convert("RGBA")
+        original_array = np.array(original_rgba)
+
+        # Segmentation only for object detection
+        segmented = remove(original_rgba)
+        segmented_array = np.array(segmented)
+
+        alpha = segmented_array[:, :, 3]
+
+        # Detect objects
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            (alpha > 0).astype(np.uint8),
+            connectivity=8
+        )
+
+        remove_mask = np.zeros(alpha.shape, dtype=np.uint8)
+        keep_mask = np.zeros(alpha.shape, dtype=np.uint8)
+
+        for label in range(1, num_labels):
+
+            x = stats[label, cv2.CC_STAT_LEFT]
+            y = stats[label, cv2.CC_STAT_TOP]
+            w = stats[label, cv2.CC_STAT_WIDTH]
+            h = stats[label, cv2.CC_STAT_HEIGHT]
+
+            intersects = (
+                x < x2 and
+                x + w > x1 and
+                y < y2 and
+                y + h > y1
+            )
+
+            object_mask = labels == label
+
+            if intersects:
+                keep_mask[object_mask] = 255
+            else:
+                remove_mask[object_mask] = 255
+
+        # Use ORIGINAL RGB directly
+        rgb_image = original_array[:, :, :3].copy()
+
+        # Remove unwanted objects
+        result_rgb = cv2.inpaint(
+            rgb_image,
+            remove_mask,
+            5,
+            cv2.INPAINT_TELEA
+        )
+
+        # Restore exact original selected object colors
+        result_rgb[keep_mask == 255] = rgb_image[keep_mask == 255]
+
+        # Rebuild RGBA
+        final_result = np.dstack((
+            result_rgb,
+            np.full(alpha.shape, 255, dtype=np.uint8)
+        ))
+
+        return Image.fromarray(final_result)
         
     def background_removal(self):
         if self.current_image is None:
@@ -2252,57 +2281,120 @@ class ModernImageProcessorApp:
         }
     
     def _perform_centroid_analysis(self, img_array):
-        import cv2
-        import numpy as np
-        
-        if len(img_array.shape) == 2:
-            img_array = cv2.cvtColor(img_array, cv2.COLOR_GRAY2RGB)
-        elif img_array.shape[2] == 4:
-            img_array = cv2.cvtColor(img_array, cv2.COLOR_RGBA2RGB)
-        
-        # Preprocessing
-        blurred = cv2.GaussianBlur(img_array, (7, 7), 0)
-        gray = cv2.cvtColor(blurred, cv2.COLOR_RGB2GRAY)
-        
-        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        
-        kernel = np.ones((3, 3), np.uint8)
-        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel, iterations=1)
-        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel, iterations=2)
-        
-        # Find contours
-        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        
-        min_area = 50
-        object_data = []
-        valid_contours = []
-        
-        for i, cnt in enumerate(contours):
-            area = cv2.contourArea(cnt)
-            if area >= min_area:
-                M = cv2.moments(cnt)
-                if M["m00"] != 0:
-                    cx = int(M["m10"] / M["m00"])
-                    cy = int(M["m01"] / M["m00"])
-                else:
-                    x, y, bw, bh = cv2.boundingRect(cnt)
-                    cx, cy = x + bw // 2, y + bh // 2
-                
-                object_data.append({
-                    'id': len(object_data) + 1,
-                    'area': int(area),
-                    'centroid': (cx, cy)
-                })
-                valid_contours.append(cnt)
-        
-        # Draw centroids and highlight entire objects
-        display_img = self._draw_centroid_annotations(img_array.copy(), object_data, valid_contours)
-        
+
+        # Copy original image
+        result = img_array.copy()
+
+        # Convert to grayscale
+        gray = cv2.cvtColor(img_array, cv2.COLOR_RGB2GRAY)
+
+        # Threshold
+        _, thresh = cv2.threshold(
+            gray,
+            0,
+            255,
+            cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+
+        # Invert if needed
+        white_pixels = np.sum(thresh == 255)
+        black_pixels = np.sum(thresh == 0)
+
+        if white_pixels > black_pixels:
+            thresh = cv2.bitwise_not(thresh)
+
+        # Connected components
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            thresh,
+            connectivity=8
+        )
+
+        # =========================
+        # IMAGE CENTER
+        # =========================
+
+        image_h, image_w = gray.shape
+
+        image_center_x = image_w // 2
+        image_center_y = image_h // 2
+
+        # Draw image center (RED)
+        cv2.circle(
+            result,
+            (image_center_x, image_center_y),
+            10,
+            (255, 0, 0),
+            -1
+        )
+
+        cv2.putText(
+            result,
+            "IMAGE CENTER",
+            (image_center_x + 15, image_center_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 0, 0),
+            2
+        )
+
+        # =========================
+        # OBJECT CENTERS
+        # =========================
+
+        object_count = 0
+
+        for label in range(1, num_labels):
+
+            # Ignore tiny objects/noise
+            area = stats[label, cv2.CC_STAT_AREA]
+
+            if area < 100:
+                continue
+
+            object_count += 1
+
+            center_x = int(centroids[label][0])
+            center_y = int(centroids[label][1])
+
+            # Draw centroid (GREEN)
+            cv2.circle(
+                result,
+                (center_x, center_y),
+                8,
+                (0, 255, 0),
+                -1
+            )
+
+            # Draw label
+            cv2.putText(
+                result,
+                f"OBJ {object_count}",
+                (center_x + 10, center_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 255, 0),
+                2
+            )
+
+            print(
+                f"Object {object_count} center: "
+                f"({center_x}, {center_y})"
+            )
+
+        print(
+            f"Image center: "
+            f"({image_center_x}, {image_center_y})"
+        )
+
+        # Return result
         return {
-            'image': Image.fromarray(display_img),
+            'image': Image.fromarray(result),
             'info': {
-                'num_objects': len(object_data),
-                'objects': object_data
+                'num_objects': object_count,
+                'image_center': (
+                    image_center_x,
+                    image_center_y
+                )
             }
         }
     

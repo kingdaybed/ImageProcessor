@@ -21,6 +21,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 from PIL import Image, ImageTk, ImageDraw, ImageFilter, ImageOps
 import numpy as np
 import cv2
+from rembg import remove
 
 # ============================================
 # VISUALIZATION
